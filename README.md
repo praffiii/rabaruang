@@ -45,8 +45,9 @@ See [app/README.md](app/README.md) for the offline test checklist and release bu
 
 Material AI assistance, disclosed as the STACK 2026 rules require:
 
-- **Claude Code (Anthropic)** was used as a coding agent for the TypeScript board-vision code, the Kotlin TalkBack view ([`app/modules/raba-touch`](app/modules/raba-touch)), the React Native screens and the tests, working to the lead engineer's specifications and review.
+- **Claude Code (Anthropic)** was used as a coding agent for the TypeScript board-vision code, the Kotlin TalkBack view ([`app/modules/raba-touch`](app/modules/raba-touch)), the React Native screens and the tests, working to the tech lead's specifications and review.
 - **Gemini 4 Neon (Google, via Antigravity)** was a second reviewer: it reviewed the redesign approach and most pull requests before merge. Its findings were checked before anything was changed.
+- **Semifinal video and proposal cover.** The classroom footage that opens the video and the narration at 0:05 were generated with ElevenLabs. The hand over the phone is an image from Figma's image generator. The illustration on the proposal's cover is AI-generated. Claude Code built the video's animated scenes and assembled the edit. The phone screens in the video are recordings of the app, except the scan, which is a reenactment and is labelled as one on screen.
 - **At runtime the app uses no generative or cloud AI.** The only models it runs are on the phone: PP-OCRv6 small to read text, and Android's speech recognizer for captions. Axes, curves and shapes come from plain image processing.
 - The first web demo in [`legacy/web-prototype/`](legacy/web-prototype) sent board photos to Google Gemini in the cloud. It is archived and is not part of the app.
 
