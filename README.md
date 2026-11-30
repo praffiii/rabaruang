@@ -43,7 +43,12 @@ See [app/README.md](app/README.md) for the offline test checklist and release bu
 
 ## AI assistance
 
-Built with Claude Code. The app itself uses no cloud AI.
+Material AI assistance, disclosed as the STACK 2026 rules require:
+
+- **Claude Code (Anthropic)** was used as a coding agent for the TypeScript board-vision code, the Kotlin TalkBack view ([`app/modules/raba-touch`](app/modules/raba-touch)), the React Native screens and the tests, working to the lead engineer's specifications and review.
+- **Gemini 4 Neon (Google, via Antigravity)** was a second reviewer: it reviewed the redesign approach and most pull requests before merge. Its findings were checked before anything was changed.
+- **At runtime the app uses no generative or cloud AI.** The only models it runs are on the phone: PP-OCRv6 small to read text, and Android's speech recognizer for captions. Axes, curves and shapes come from plain image processing.
+- The first web demo in [`legacy/web-prototype/`](legacy/web-prototype) sent board photos to Google Gemini in the cloud. It is archived and is not part of the app.
 
 ## License
 
