@@ -1,6 +1,6 @@
 /// <reference types="bun" />
 import { expect, test } from "bun:test";
-import { SAMPLE_GRAPH, boardShape, fixCaption, hitTest, findPhrase, isNewBoard, matchSentence, project, rabaNodes } from "./board";
+import { SAMPLE_GRAPH, boardCoordinate, boardShape, findPhrase, fitProject, fixCaption, formatCoordinate, formatNumberId, hitTest, isNewBoard, matchSentence, project, rabaNodes, type Board } from "./board";
 
 const view = project(SAMPLE_GRAPH, 1000, 1000);
 
@@ -92,4 +92,60 @@ test("a name split by punctuation in the caption is still found and marked", () 
   const match = matchSentence(SAMPLE_GRAPH, "lalu naik sampai titik, B");
   expect(match.phrase).toBe("titik, B");
   expect(findPhrase("lalu naik sampai titik, B", match.phrase!)).toBe(17);
+});
+
+test("calibrated coordinates format cleanly in Indonesian and map back through fitProject", () => {
+  const calibration = {
+    x: { ax: 200, ay: 700, ux: 1, uy: 0, slope: 0.01, intercept: 0, decimals: 1 },
+    y: { ax: 200, ay: 700, ux: 0, uy: -1, slope: 0.001, intercept: 0, decimals: 2 },
+  };
+  expect(formatNumberId(0.2, 2)).toBe("0,2");
+  expect(formatNumberId(-0.0000001, 2)).toBe("0");
+  expect(boardCoordinate(calibration, 450, 450)).toEqual({ x: 2.5, y: 0.25 });
+  expect(formatCoordinate(calibration, 450, 450)).toBe("x = 2,5, y = 0,25");
+  expect(formatCoordinate(calibration, 450, 450, true)).toBe("x ≈ 2,5 · y ≈ 0,25");
+
+  // A small drawing occupying the middle 30% of the photo zooms to fill the Raba canvas,
+  // and toBoard maps screen coordinates back to the original 0-1000 board space.
+  const small: Board = {
+    ...SAMPLE_GRAPH,
+    lines: [
+      { id: "x", label: "Sumbu x", role: "axis", points: [{ x: 350, y: 600 }, { x: 650, y: 600 }], keywords: [] },
+      { id: "y", label: "Sumbu y", role: "axis", points: [{ x: 350, y: 600 }, { x: 350, y: 350 }], keywords: [] },
+    ],
+    marks: [{ id: "p1", label: "P1", spoken: "Titik 1", kind: "point", x: 500, y: 450, w: 30, h: 30, keywords: [] }],
+  };
+  const fitted = fitProject(small, 400, 400);
+  const p1 = fitted.marks[0]!;
+  const back = fitted.toBoard(p1.x, p1.y);
+  expect(back.x).toBeCloseTo(500, 1);
+  expect(back.y).toBeCloseTo(450, 1);
+  // The axis now spans most of the 400 px width instead of staying cramped at 120 px.
+  const xLine = fitted.lines[0]!;
+  expect(xLine.points[1]!.x - xLine.points[0]!.x).toBeGreaterThan(250);
+});
+
+test("piecewise-linear ticks calibrate non-uniform hand-drawn scales (0.1, 0.2, 0.5) exactly at every tick", () => {
+  const cal = {
+    y: {
+      ax: 100,
+      ay: 900,
+      ux: 0,
+      uy: -1,
+      slope: 0.0005,
+      intercept: 0,
+      decimals: 2,
+      ticks: [
+        { pos: 0, value: 0, label: "0", point: { x: 100, y: 900 } },
+        { pos: 200, value: 0.1, label: "0,1", point: { x: 100, y: 700 } },
+        { pos: 400, value: 0.2, label: "0,2", point: { x: 100, y: 500 } },
+        { pos: 600, value: 0.5, label: "0,5", point: { x: 100, y: 300 } },
+      ],
+    },
+  };
+  expect(boardCoordinate(cal, 100, 700)?.y).toBeCloseTo(0.1, 5);
+  expect(boardCoordinate(cal, 100, 500)?.y).toBeCloseTo(0.2, 5);
+  expect(boardCoordinate(cal, 100, 300)?.y).toBeCloseTo(0.5, 5);
+  // Halfway between 0.2 (y=500) and 0.5 (y=300) is 0.35.
+  expect(boardCoordinate(cal, 100, 400)?.y).toBeCloseTo(0.35, 5);
 });

@@ -71,6 +71,7 @@
           "enableFFmpeg": false
         }
       ],
+      "./plugins/withOboeJniLibs",
       [
         "expo-font",
         {

@@ -140,12 +140,59 @@ export async function readPhoto(
 // were never found, even with no confidence cut-off). Read a band along each
 // axis again at three times the size, for its numbers only. A finding the
 // axis runs through is a tick mark read as "1", not a number.
+// Widened to 8.5% so multi-character decimals like "0.5" beside a y axis are
+// never clipped, and the axis line itself is masked out in the zoomed crop so
+// horizontal tick marks ("-|") do not merge with numbers as a trailing "7".
 const ZOOM = 3;
-const BAND = 0.05; // of the picture's longer side, on each side of the axis
+const BAND = 0.085; // of the picture's longer side, on each side of the axis
 // A mark read on its own is shown about this tall, in px: big for the reader.
 const MARK_HEIGHT = 48;
 // One number, or negative numbers run together ("-2-1").
 const NUMBERS = /^(?:[-−–—]?\d+(?:[.,]\d+)?)+$/;
+
+// Paints over the axis line in a zoomed RGBA crop with the crop's median
+// background colour so tick-axis corners ("-|") do not merge into adjacent
+// scale numbers (e.g. "0.2" + "-|" being read as "0.27").
+function maskAxisLine(data: Uint8Array, width: number, height: number, a: Point, b: Point, radius: number) {
+  const rs: number[] = [];
+  const gs: number[] = [];
+  const bs: number[] = [];
+  const step = Math.max(1, Math.floor((width * height) / 400));
+  for (let i = 0; i < width * height; i += step) {
+    rs.push(data[i * 4]!);
+    gs.push(data[i * 4 + 1]!);
+    bs.push(data[i * 4 + 2]!);
+  }
+  rs.sort((p, q) => p - q);
+  gs.sort((p, q) => p - q);
+  bs.sort((p, q) => p - q);
+  const bgR = rs[rs.length >> 1] ?? 220;
+  const bgG = gs[gs.length >> 1] ?? 220;
+  const bgB = bs[bs.length >> 1] ?? 220;
+
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1) return;
+  const x0 = Math.max(0, Math.floor(Math.min(a.x, b.x) - radius));
+  const x1 = Math.min(width - 1, Math.ceil(Math.max(a.x, b.x) + radius));
+  const y0 = Math.max(0, Math.floor(Math.min(a.y, b.y) - radius));
+  const y1 = Math.min(height - 1, Math.ceil(Math.max(a.y, b.y) + radius));
+  const rSq = radius * radius;
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      const t = Math.max(0, Math.min(1, ((x - a.x) * dx + (y - a.y) * dy) / lenSq));
+      const px = a.x + t * dx;
+      const py = a.y + t * dy;
+      if ((x - px) ** 2 + (y - py) ** 2 <= rSq) {
+        const idx = (y * width + x) * 4;
+        data[idx] = bgR;
+        data[idx + 1] = bgG;
+        data[idx + 2] = bgB;
+      }
+    }
+  }
+}
 
 async function readAlongAxes(
   source: { uri: string; width: number; height: number },
@@ -161,7 +208,7 @@ async function readAlongAxes(
     const x = Math.min(a.x, b.x) - pad;
     const y = Math.min(a.y, b.y) - pad;
     const part = { x, y, width: Math.max(a.x, b.x) + pad - x, height: Math.max(a.y, b.y) + pad - y };
-    const found = await readPart(source, picture, part, ZOOM, recognize);
+    const found = await readPart(source, picture, part, ZOOM, recognize, { a, b });
     out.push(...found.filter((d) => NUMBER.test(d.text.trim()) && !crossedBy(d.quad, a, b, d.text.trim() === "1" ? 1 / 3 : 0)));
   }
   return out;
@@ -176,6 +223,7 @@ async function readPart(
   part: { x: number; y: number; width: number; height: number },
   zoom: number,
   recognize: Recognize,
+  maskAxis?: { a: Point; b: Point },
 ): Promise<OcrDetection[]> {
   const x = Math.max(0, Math.round(part.x));
   const y = Math.max(0, Math.round(part.y));
@@ -191,6 +239,11 @@ async function readPart(
   forget(image.uri);
   const decoded = jpeg.decode(fromBase64(image.base64!), { useTArray: true, formatAsRGBA: true });
   const data = new Uint8Array(decoded.data.buffer, decoded.data.byteOffset, decoded.data.byteLength);
+  if (maskAxis) {
+    const toZoom = (p: Point) => ({ x: ((p.x - x) / width) * decoded.width, y: ((p.y - y) / height) * decoded.height });
+    const radius = Math.max(4, Math.round((decoded.width / width) * 5));
+    maskAxisLine(data, decoded.width, decoded.height, toZoom(maskAxis.a), toZoom(maskAxis.b), radius);
+  }
   const found = await recognize({ data, width: decoded.width, height: decoded.height, format: "rgba", layout: "hwc" });
   const back = width / decoded.width; // reader pixels per zoomed pixel
   const place = (p: Point) => ({ x: x + p.x * back, y: y + p.y * back });

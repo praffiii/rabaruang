@@ -5,13 +5,14 @@ import { AccessibilityInfo, PixelRatio, ScrollView, StyleSheet, Text, useWindowD
 import Animated from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { RabaTouchView } from "../../modules/raba-touch";
-import { BOARD_WORDS, findPhrase, fixCaption, isLine, matchSentence, project, rabaNodes, spokenOf, type BoardElement, type Point } from "../lib/board";
+import { BOARD_WORDS, findPhrase, fitProject, fixCaption, formatCoordinate, isLine, matchSentence, project, rabaNodes, spokenOf, type BoardAnalysis, type BoardCalibration, type BoardElement, type FittedView, type Point } from "../lib/board";
 import { checkOffline, startCaptions, stopCaptions, type Offline } from "../lib/captions";
 import { captionLog, EMPTY_LOG, type CaptionLine } from "../lib/captions-log";
 import { getPrefs, usePrefs } from "../lib/use-prefs";
 import type { Reading } from "../lib/read-board";
 import { buzz, playTone, restTone, say, speak, stopTone } from "../lib/sound";
 import { getReading } from "../lib/store";
+import { explainBoardWithLocalVlm } from "../lib/vlm";
 import { BoardPhoto } from "../ui/BoardPhoto";
 import { Button, Chip, Press, ReadoutCard, TopBar } from "../ui/components";
 import { Icon } from "../ui/icons";
@@ -63,7 +64,10 @@ export function BoardView(props: {
   // the other parts leave, so every control stays on screen.
   const aspect = reading.photo ? reading.photo.height / reading.photo.width : 0.75;
   const size = area ? (area.width * aspect <= area.height ? { width: area.width, height: area.width * aspect } : { width: area.height / aspect, height: area.height }) : null;
-  const view = useMemo(() => (size ? project(reading.board, size.width, size.height) : null), [reading, size?.width, size?.height]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Raba auto-fits the drawn graph to fill the vector canvas cleanly; Sorot
+  // uses exact photo-aligned projection so the teal ring matches the photo.
+  const rabaView = useMemo<FittedView | null>(() => (size ? fitProject(reading.board, size.width, size.height) : null), [reading, size?.width, size?.height]); // eslint-disable-line react-hooks/exhaustive-deps
+  const photoView = useMemo(() => (size ? project(reading.board, size.width, size.height) : null), [reading, size?.width, size?.height]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(
     () => () => {
@@ -95,6 +99,12 @@ export function BoardView(props: {
   const unsure = board.marks.filter((m) => m.uncertain).length;
   const named = board.marks.filter((m) => m.kind === "point").length;
 
+  const liveCoordinate = useMemo(() => {
+    if (!finger || !rabaView || !board.calibration) return "";
+    const bp = rabaView.toBoard(finger.x, finger.y);
+    return formatCoordinate(board.calibration, bp.x, bp.y, true);
+  }, [finger, rabaView, board.calibration]);
+
   const summary = () => {
     const text = board.found ? board.summary : board.hint;
     if (screenReader) AccessibilityInfo.announceForAccessibility(text);
@@ -111,14 +121,15 @@ export function BoardView(props: {
       />
       {notice}
       <View style={styles().area} onLayout={(e) => setArea({ width: e.nativeEvent.layout.width, height: e.nativeEvent.layout.height })}>
-        {view && size ? (
+        {rabaView && photoView && size ? (
           mode === "raba" ? (
             <View style={[styles().canvas, size]}>
               {/* The drawing stays put while the finger moves; only the point is redrawn. */}
-              <RabaCanvas board={reading.board} view={view} width={size.width} height={size.height} />
+              <RabaCanvas board={reading.board} view={rabaView} width={size.width} height={size.height} ring={shown} />
               <FingerPoint finger={finger} width={size.width} height={size.height} />
               <RabaLayer
-                view={view}
+                view={rabaView}
+                calibration={board.calibration}
                 width={size.width}
                 height={size.height}
                 screenReader={!!screenReader}
@@ -137,10 +148,10 @@ export function BoardView(props: {
               />
             </View>
           ) : reading.photo ? (
-            <BoardPhoto uri={reading.photo.uri} view={view} width={size.width} height={size.height} ring={shown} />
+            <BoardPhoto uri={reading.photo.uri} view={photoView} width={size.width} height={size.height} ring={shown} />
           ) : (
             <View style={[styles().canvas, size]} importantForAccessibility="no-hide-descendants">
-              <RabaCanvas board={reading.board} view={view} width={size.width} height={size.height} ring={shown} />
+              <RabaCanvas board={reading.board} view={rabaView} width={size.width} height={size.height} ring={shown} />
             </View>
           )
         ) : null}
@@ -158,7 +169,24 @@ export function BoardView(props: {
         </Animated.View>
       ) : mode === "raba" ? (
         <Animated.View key="readout" entering={appear} style={styles().bottom}>
-          <Readout element={shown} kicker={focused && screenReader ? "Fokus TalkBack" : "Di bawah jari"} />
+          {board.analysis ? (
+            <AnalysisPanel
+              reading={reading}
+              analysis={board.analysis}
+              activeId={shown?.id ?? null}
+              screenReader={!!screenReader}
+              onSelectPoint={(id) => {
+                const target = board.marks.find((m) => m.id === id) ?? null;
+                setActive(target);
+                setFocused(false);
+                if (target) {
+                  if (screenReader) AccessibilityInfo.announceForAccessibility(target.spoken);
+                  else say(target.spoken);
+                }
+              }}
+            />
+          ) : null}
+          <Readout element={shown} kicker={focused && screenReader ? "Fokus TalkBack" : "Di bawah jari"} coordinate={liveCoordinate} />
           <Button type="primary" label="Ringkasan" icon="summary" onPress={summary} />
         </Animated.View>
       ) : (
@@ -168,9 +196,187 @@ export function BoardView(props: {
   );
 }
 
+const ANALYSIS_KICKER: Record<NonNullable<BoardAnalysis["category"]>, string> = {
+  graph: "INTERPRETASI GRAFIK",
+  geometry: "INTERPRETASI GEOMETRI",
+  flowchart: "INTERPRETASI ALUR",
+  formula: "INTERPRETASI RUMUS",
+  diagram: "INTERPRETASI PAPAN",
+};
+
+// Compact, collapsible general-STEM interpretation panel showing detected
+// structure, interactive element chips, deterministic insights, and an optional
+// lazy-loaded on-device VLM (LFM 2.5 VL 450M) explanation button.
+function AnalysisPanel(props: {
+  reading: Reading;
+  analysis: BoardAnalysis;
+  activeId: string | null;
+  screenReader: boolean;
+  onSelectPoint: (id: string) => void;
+}) {
+  const { reading, analysis, activeId, screenReader, onSelectPoint } = props;
+  const [expanded, setExpanded] = useState(false);
+  const [aiState, setAiState] = useState<"idle" | "downloading" | "thinking" | "ready" | "error">("idle");
+  const [aiProgress, setAiProgress] = useState(0);
+  const [aiText, setAiText] = useState("");
+  const abortRef = useRef<AbortController | null>(null);
+
+  // Reset and abort any in-flight VLM request when switching boards or unmounting.
+  useEffect(() => {
+    setAiState("idle");
+    setAiText("");
+    setAiProgress(0);
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, [reading]);
+
+  const runLocalAi = async () => {
+    if (!reading.photo) return;
+    if (aiState === "downloading" || aiState === "thinking") {
+      abortRef.current?.abort();
+      setAiState("idle");
+      return;
+    }
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+    setExpanded(true);
+    setAiState("downloading");
+    setAiProgress(0);
+    setAiText("");
+    try {
+      const answer = await explainBoardWithLocalVlm({
+        photoUri: reading.photo.uri,
+        board: reading.board,
+        texts: reading.texts,
+        signal: ctrl.signal,
+        onProgress: (pct) => {
+          setAiProgress(pct);
+          if (pct >= 100) setAiState("thinking");
+        },
+        onToken: (partial) => {
+          setAiState("thinking");
+          setAiText(partial);
+        },
+      });
+      if (ctrl.signal.aborted) return;
+      setAiText(answer || "Model tidak menghasilkan penjelasan tambahan.");
+      setAiState("ready");
+    } catch (e) {
+      if (ctrl.signal.aborted) return;
+      setAiText(`AI lokal belum dapat dijalankan (${String(e)}). Interpretasi deterministik tetap aktif.`);
+      setAiState("error");
+    }
+  };
+
+  const speakAi = () => {
+    if (!aiText) return;
+    if (screenReader) AccessibilityInfo.announceForAccessibility(aiText);
+    else speak(aiText);
+  };
+
+  const kicker = ANALYSIS_KICKER[analysis.category ?? "graph"];
+  const s = styles();
+  return (
+    <View style={s.analysisCard}>
+      <Press
+        accessibilityRole="button"
+        accessibilityState={{ expanded }}
+        accessibilityLabel={`${kicker}. ${analysis.shape}. Ketuk untuk ${expanded ? "menutup" : "melihat"} detail.`}
+        onPress={() => setExpanded((v) => !v)}
+        style={s.analysisHead}
+      >
+        <View style={{ flex: 1, gap: 2 }}>
+          <Text style={[type.kicker, { color: t.pointText }]}>{kicker}</Text>
+          <Text style={[type.label, { color: t.text1, fontSize: 15 }]} numberOfLines={2}>
+            {analysis.shape}
+          </Text>
+        </View>
+        <Text style={[type.small, { color: t.primaryText, fontWeight: "700" }]}>{expanded ? "Tutup" : "Detail"}</Text>
+      </Press>
+
+      {analysis.points.length ? (
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.pointRow}>
+          {analysis.points.map((pt) => {
+            const on = activeId === pt.id;
+            const isPeak = pt.role === "peak" || pt.role === "valley";
+            return (
+              <Press
+                key={pt.id}
+                accessibilityRole="button"
+                accessibilityLabel={`${pt.spokenName}, ${pt.roleLabel}${pt.coordText ? `, di ${pt.coordText}` : ""}`}
+                onPress={() => onSelectPoint(pt.id)}
+                style={[s.pointPill, (on || isPeak) && s.pointPillAccent, on && s.pointPillActive]}
+              >
+                <Text style={[type.small, { color: on ? t.onPrimary : t.text1, fontWeight: "700" }]}>
+                  {pt.label}
+                  {pt.role === "peak" ? " · Puncak" : pt.role === "valley" ? " · Lembah" : ""}
+                </Text>
+                {pt.coordText ? (
+                  <Text style={[type.small, { color: on ? t.onPrimary : t.text3, fontSize: 12 }]}>{pt.coordText}</Text>
+                ) : null}
+              </Press>
+            );
+          })}
+        </ScrollView>
+      ) : null}
+
+      {expanded ? (
+        <ScrollView style={s.insightScroll} contentContainerStyle={s.insightList} nestedScrollEnabled>
+          {analysis.insights.map((line, i) => (
+            <Text key={i} style={[type.small, { color: t.text2, lineHeight: 20 }]}>
+              {`• ${line}`}
+            </Text>
+          ))}
+          {reading.photo ? (
+            <View style={s.aiBox}>
+              <View style={s.aiRow}>
+                <Press
+                  accessibilityRole="button"
+                  onPress={runLocalAi}
+                  style={s.aiBtn}
+                >
+                  <Text style={[type.small, { color: t.pointText, fontWeight: "700" }]}>
+                    {aiState === "downloading"
+                      ? `Mengunduh AI lokal… ${aiProgress}% (Batal)`
+                      : aiState === "thinking"
+                        ? "Menganalisis papan… (Hentikan)"
+                        : aiState === "ready"
+                          ? "Ulangi analisis AI lokal"
+                          : "Jelaskan lebih dalam (AI lokal · 450M)"}
+                  </Text>
+                </Press>
+                {aiState === "ready" && aiText ? (
+                  <Press accessibilityRole="button" onPress={speakAi} style={s.aiSpeakBtn}>
+                    <Text style={[type.small, { color: t.primaryText, fontWeight: "700" }]}>Bacakan</Text>
+                  </Press>
+                ) : null}
+              </View>
+              {aiText ? (
+                <Text style={[type.small, { color: aiState === "error" ? t.warnText : t.text1, lineHeight: 20 }]}>
+                  {aiText}
+                </Text>
+              ) : null}
+            </View>
+          ) : null}
+        </ScrollView>
+      ) : null}
+    </View>
+  );
+}
+
 // What is under the finger, as the app says it.
-function Readout({ element, kicker }: { element: BoardElement | null; kicker: string }) {
-  if (!element) return <ReadoutCard kicker="Di bawah jari" value="Sentuh dan geser jari di gambar." />;
+function Readout({ element, kicker, coordinate }: { element: BoardElement | null; kicker: string; coordinate?: string }) {
+  if (!element) {
+    return (
+      <ReadoutCard
+        kicker="Di bawah jari"
+        value={coordinate || "Sentuh dan geser jari di gambar."}
+        detail={coordinate ? "Area kosong di grafik" : undefined}
+      />
+    );
+  }
   if (!isLine(element) && element.uncertain) {
     return <ReadoutCard tone="warn" icon="warning" kicker="Kurang yakin" value="Tulisan tidak terbaca" detail="Tulisan di bagian ini tidak terbaca dengan yakin." />;
   }
@@ -183,10 +389,12 @@ function Readout({ element, kicker }: { element: BoardElement | null; kicker: st
         line && element.role !== "axis" ? (
           <View style={styles().cues}>
             <Icon name="tone" size={16} color={t.text3} />
-            <Text style={[type.small, { color: t.text2 }]}>Nada mengikuti tinggi</Text>
+            <Text style={[type.small, { color: t.text2 }]}>{coordinate ? `${coordinate} · Nada mengikuti tinggi` : "Nada mengikuti tinggi"}</Text>
             <Icon name="vibrate" size={16} color={t.text3} />
             <Text style={[type.small, { color: t.text2 }]}>Getar</Text>
           </View>
+        ) : coordinate && line ? (
+          coordinate
         ) : undefined
       }
     />
@@ -199,7 +407,8 @@ function Readout({ element, kicker }: { element: BoardElement | null; kicker: st
 // focus can reach every part by touch or by swipe. The tutorial reuses it as
 // its practice box.
 export function RabaLayer(props: {
-  view: NonNullable<ReturnType<typeof project>>;
+  view: NonNullable<ReturnType<typeof project>> & { toBoard?: (px: number, py: number) => Point };
+  calibration?: BoardCalibration;
   width: number;
   height: number;
   screenReader: boolean;
@@ -209,7 +418,7 @@ export function RabaLayer(props: {
   onTouching?: (touching: boolean) => void;
   hostLabel?: string;
 }) {
-  const { view, width, height, screenReader, onActive, onFocused, onFinger, onTouching, hostLabel = "Papan. Geser jari untuk menjelajah." } = props;
+  const { view, calibration, width, height, screenReader, onActive, onFocused, onFinger, onTouching, hostLabel = "Papan. Geser jari untuk menjelajah." } = props;
   const current = useRef<BoardElement | null>(null);
   const lineTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(lineTimer.current), []);
@@ -232,8 +441,13 @@ export function RabaLayer(props: {
     if (element && !isLine(element) && prefs.vibrate) buzz(true);
     // With TalkBack on, TalkBack speaks the labels; the app stays quiet.
     if (!element || screenReader) return;
-    if (isLine(element)) lineTimer.current = setTimeout(() => say(element.label), 450);
-    else say(element.spoken);
+    if (isLine(element)) {
+      const bp = view.toBoard ? view.toBoard(x, y) : { x: (x / (width || 1)) * 1000, y: (y / (height || 1)) * 1000 };
+      const coord = calibration && element.role === "curve" ? formatCoordinate(calibration, bp.x, bp.y) : "";
+      lineTimer.current = setTimeout(() => say(coord ? `${element.label}, di ${coord}` : element.label), 450);
+    } else {
+      say(element.spoken);
+    }
   }
 
   function leave() {
@@ -411,15 +625,27 @@ function Caption({ line, old, size }: { line: CaptionLine; old: boolean; size: {
 
 const styles = themed(() =>
   StyleSheet.create({
-  page: { flex: 1, backgroundColor: t.bg },
-  area: { flex: 1, alignItems: "center", justifyContent: "flex-start", marginHorizontal: 16 },
-  canvas: { borderRadius: 16, overflow: "hidden", backgroundColor: t.recess, borderWidth: 1, borderColor: t.line },
-  bottom: { gap: 12, paddingHorizontal: 16, paddingTop: 12 },
-  row: { flexDirection: "row", gap: 10 },
-  cues: { flexDirection: "row", alignItems: "center", gap: 6, marginTop: 6 },
-  captions: { borderRadius: 16, backgroundColor: t.recess, borderWidth: 1, borderColor: t.line },
+    page: { flex: 1, backgroundColor: t.bg },
+    area: { flex: 1, alignItems: "center", justifyContent: "flex-start", marginHorizontal: 16 },
+    canvas: { borderRadius: 16, overflow: "hidden", backgroundColor: t.recess, borderWidth: 1, borderColor: t.line },
+    bottom: { gap: 12, paddingHorizontal: 16, paddingTop: 12 },
+    row: { flexDirection: "row", gap: 10 },
+    cues: { flexDirection: "row", alignItems: "center", gap: 6, marginTop: 6, flexWrap: "wrap" },
+    captions: { borderRadius: 16, backgroundColor: t.recess, borderWidth: 1, borderColor: t.line },
     captionsInner: { flexGrow: 1, justifyContent: "flex-end", paddingHorizontal: 18, paddingVertical: 14, gap: 2 },
     pillWrap: { position: "absolute", alignSelf: "center", bottom: 10 },
     pill: { minHeight: 40, paddingHorizontal: 16, borderRadius: 999, backgroundColor: t.primary, justifyContent: "center" },
+    analysisCard: { borderRadius: 16, backgroundColor: t.surface, borderWidth: 1, borderColor: t.line, paddingHorizontal: 14, paddingVertical: 10, gap: 8 },
+    analysisHead: { flexDirection: "row", alignItems: "center", gap: 10, minHeight: 36 },
+    pointRow: { flexDirection: "row", gap: 8, paddingVertical: 2 },
+    pointPill: { paddingHorizontal: 10, paddingVertical: 6, borderRadius: 10, backgroundColor: t.fill, borderWidth: 1, borderColor: t.line, gap: 1 },
+    pointPillAccent: { borderColor: t.point },
+    pointPillActive: { backgroundColor: t.primary, borderColor: t.primaryRing },
+    insightScroll: { maxHeight: 180 },
+    insightList: { gap: 6, paddingTop: 6, borderTopWidth: 1, borderTopColor: t.line },
+    aiBox: { marginTop: 4, paddingTop: 8, borderTopWidth: 1, borderTopColor: t.line, gap: 6 },
+    aiRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" },
+    aiBtn: { paddingHorizontal: 10, paddingVertical: 6, borderRadius: 10, backgroundColor: t.fill, borderWidth: 1, borderColor: t.point },
+    aiSpeakBtn: { paddingHorizontal: 10, paddingVertical: 6, borderRadius: 10, backgroundColor: t.fill, borderWidth: 1, borderColor: t.lineStrong },
   }),
 );

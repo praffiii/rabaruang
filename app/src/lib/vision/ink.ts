@@ -18,6 +18,8 @@ export type Ink = {
   vertical: Segment[];
   strokes: Stroke[];
   shapes: Shape[];
+  // Cross ("X") or tick markers drawn directly on a curve, in ink pixels.
+  markers?: Point[];
 };
 // A closed shape, named the way a maths lesson names it, with its outline.
 export type Shape = Rect & { name: string; outline: Point[] };
@@ -779,6 +781,101 @@ function centreLine(c: Component, w: number, binSize: number): Stroke {
   return toStroke(points);
 }
 
+// Finds cross ("X") markers drawn directly on a curve: places where ink sticks
+// out clearly on both sides of the traced centre line within a compact span.
+function findCurveMarkers(c: Component, stroke: Stroke, w: number, diagonal: number): Point[] {
+  const pts = stroke.points;
+  if (stroke.straight || pts.length < 4) return [];
+  const cumLen = [0];
+  for (let i = 1; i < pts.length; i++) {
+    cumLen.push(cumLen[i - 1]! + Math.hypot(pts[i]!.x - pts[i - 1]!.x, pts[i]!.y - pts[i - 1]!.y));
+  }
+  const totalLen = cumLen.at(-1)!;
+  if (totalLen < diagonal * 0.08) return [];
+
+  const samples: { along: number; signed: number }[] = [];
+  const absDists: number[] = [];
+  for (const i of c.pixels) {
+    const px = i % w;
+    const py = (i - px) / w;
+    let bestD = Infinity;
+    let bestSigned = 0;
+    let bestAlong = 0;
+    for (let s = 1; s < pts.length; s++) {
+      const a = pts[s - 1]!;
+      const b = pts[s]!;
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const lenSq = dx * dx + dy * dy;
+      const len = Math.sqrt(lenSq) || 1;
+      const t = lenSq ? Math.max(0, Math.min(1, ((px - a.x) * dx + (py - a.y) * dy) / lenSq)) : 0;
+      const projX = a.x + t * dx;
+      const projY = a.y + t * dy;
+      const rx = px - projX;
+      const ry = py - projY;
+      const d = Math.hypot(rx, ry);
+      if (d < bestD) {
+        bestD = d;
+        bestSigned = (rx * -dy + ry * dx) / len;
+        bestAlong = cumLen[s - 1]! + t * len;
+      }
+    }
+    samples.push({ along: bestAlong, signed: bestSigned });
+    absDists.push(bestD);
+  }
+  absDists.sort((a, b) => a - b);
+  const baseHalf = absDists[Math.floor(absDists.length * 0.75)] ?? 2;
+  const armThresh = Math.max(4.5, baseHalf * 2.3);
+  const tipThresh = Math.max(5.5, baseHalf * 2.6);
+  const arms = samples.filter((s) => Math.abs(s.signed) >= armThresh).sort((a, b) => a.along - b.along);
+  if (!arms.length) return [];
+
+  const clusterGap = Math.max(10, diagonal * 0.035);
+  const maxSpan = Math.max(24, diagonal * 0.085);
+  const clusters: { along: number; signed: number }[][] = [];
+  for (const a of arms) {
+    const last = clusters.at(-1);
+    if (last && a.along - last.at(-1)!.along <= clusterGap) last.push(a);
+    else clusters.push([a]);
+  }
+
+  const pointAt = (along: number): Point => {
+    for (let s = 1; s < pts.length; s++) {
+      if (along <= cumLen[s]! || s === pts.length - 1) {
+        const segLen = cumLen[s]! - cumLen[s - 1]! || 1;
+        const t = Math.max(0, Math.min(1, (along - cumLen[s - 1]!) / segLen));
+        return { x: pts[s - 1]!.x + (pts[s]!.x - pts[s - 1]!.x) * t, y: pts[s - 1]!.y + (pts[s]!.y - pts[s - 1]!.y) * t };
+      }
+    }
+    return pts[0]!;
+  };
+
+  const out: Point[] = [];
+  for (const cl of clusters) {
+    const span = cl.at(-1)!.along - cl[0]!.along;
+    if (span > maxSpan) continue;
+    let posCount = 0;
+    let negCount = 0;
+    let maxPos = 0;
+    let maxNeg = 0;
+    let sumAlong = 0;
+    for (const s of cl) {
+      sumAlong += s.along;
+      if (s.signed > 0) {
+        posCount++;
+        if (s.signed > maxPos) maxPos = s.signed;
+      } else {
+        negCount++;
+        if (-s.signed > maxNeg) maxNeg = -s.signed;
+      }
+    }
+    if (posCount >= 3 && negCount >= 3 && maxPos >= tipThresh && maxNeg >= tipThresh) {
+      out.push(pointAt(sumAlong / cl.length));
+    }
+  }
+  return out;
+}
+
 // Straight when no point strays far from the chord between the ends.
 function toStroke(points: Point[]): Stroke {
   const a = points[0]!;
@@ -789,22 +886,26 @@ function toStroke(points: Point[]): Stroke {
   return { points: straight ? [a, b] : points, straight };
 }
 
-// Rejoins a curve that a straight line cut into pieces. Two pieces join when
-// one ends close to where the other starts and either
-// - the curve crossed the line: the curve and the gap run the same way, within
-//   30 degrees (a sine crossing the x axis), or
+// Rejoins a curve that a straight line or erased marker cut into pieces. Two
+// pieces join when one ends close to where the other starts and either:
+// - the curve crossed a line: the curve and the gap run the same way, within
+//   30 degrees (a sine crossing the x axis),
 // - the curve ran along the line: both ends sit on the same line and the gap
-//   runs along it (y = x squared with its vertex on the origin, where the
-//   curve touches the axis and the axis took that stretch).
+//   runs along it (y = x squared with its vertex on the origin), or
+// - the curve turned smoothly over a peak/valley cut by an erased text/marker
+//   box (like an "X" written on a parabola's peak) or a brief pen lift.
 // Strokes that merely end near each other stay apart.
-// A curve may hug the line for a while (y = x cubed), so a gap along a line
-// may be twice as long as one across it.
-function joinPieces(strokes: Stroke[], lines: Segment[], gap: number, near: number): Stroke[] {
+function joinPieces(strokes: Stroke[], lines: Segment[], gap: number, near: number, erasedRects: Rect[] = []): Stroke[] {
   const onLine = (p: Point, q: Point) =>
     lines.some((l) => {
       const along = heading(l.a, l.b);
       return distanceToSegment(p, l.a, l.b) <= near && distanceToSegment(q, l.a, l.b) <= near && Math.min(bend(heading(p, q), along), bend(heading(q, p), along)) < Math.PI / 9;
     });
+  const acrossErased = (p: Point, q: Point) => {
+    const mx = (p.x + q.x) / 2;
+    const my = (p.y + q.y) / 2;
+    return erasedRects.some((r) => mx >= r.x - near && mx <= r.x + r.w + near && my >= r.y - near && my <= r.y + r.h + near);
+  };
   // Always make the closest acceptable join first, so a piece is not joined
   // past its real neighbour.
   const out = [...strokes];
@@ -824,7 +925,14 @@ function joinPieces(strokes: Stroke[], lines: Segment[], gap: number, near: numb
           const in2 = heading(start, second[1]!);
           const across = heading(end, start);
           const crossed = bend(out1, in2) <= Math.PI / 6 && bend(out1, across) <= Math.PI / 6 && bend(across, in2) <= Math.PI / 6;
-          if (!(crossed && apart <= gap) && !onLine(end, start)) continue;
+          // Smooth peak/valley continuation across an erased marker or small gap.
+          const smoothTurn =
+            apart <= gap &&
+            bend(out1, across) <= Math.PI / 3 &&
+            bend(across, in2) <= Math.PI / 3 &&
+            bend(out1, in2) <= Math.PI * 0.65 &&
+            (acrossErased(end, start) || apart <= gap * 0.55);
+          if (!(crossed && apart <= gap) && !smoothTurn && !onLine(end, start)) continue;
           best = { i, j, points: [...first, ...second], apart };
         }
       }
@@ -927,6 +1035,7 @@ export function findInk(gray: Gray, textRects: Rect[]): Ink {
   for (let i = 0; i < w * h; i++) rest[i] = mask.data[i]! & (around[i]! ^ 1);
 
   const strokes: Stroke[] = [];
+  const markers: Point[] = [];
   for (const c of components({ data: rest, width: w, height: h })) {
     const size = Math.hypot(c.x1 - c.x0, c.y1 - c.y0);
     if (size < diagonal * 0.06 || c.pixels.length < 20) continue;
@@ -938,9 +1047,11 @@ export function findInk(gray: Gray, textRects: Rect[]): Ink {
     const thickness = c.pixels.length / Math.max(c.x1 - c.x0, c.y1 - c.y0, 1);
     const relative = contrastOf(c) / strongest;
     if (relative < 0.35 || (thickness < 2 && relative < 0.6)) continue;
-    strokes.push(centreLine(c, w, diagonal * 0.02));
+    const stroke = centreLine(c, w, diagonal * 0.02);
+    strokes.push(stroke);
+    markers.push(...findCurveMarkers(c, stroke, w, diagonal));
   }
-  const joined = joinPieces(strokes, [...horizontal.segments, ...vertical.segments], diagonal * 0.1, diagonal * 0.03);
+  const joined = joinPieces(strokes, [...horizontal.segments, ...vertical.segments], diagonal * 0.1, diagonal * 0.03, textRects);
   // A curve that closes on itself once rejoined is a shape the axes cut
   // through: a circle centred on the origin.
   const open = joined.filter((s) => {
@@ -962,5 +1073,5 @@ export function findInk(gray: Gray, textRects: Rect[]): Ink {
     shapes.push({ x: x0, y: y0, w: Math.max(...xs) - x0, h: Math.max(...ys) - y0, name, outline: round ? s.points : points });
     return false;
   });
-  return { width: w, height: h, horizontal: horizontal.segments, vertical: vertical.segments, strokes: open, shapes };
+  return { width: w, height: h, horizontal: horizontal.segments, vertical: vertical.segments, strokes: open, shapes, markers };
 }

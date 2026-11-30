@@ -1,7 +1,8 @@
 // Turns found ink and read text into a Board with fixed rules, no AI.
 // Output coordinates are 0-1000 of the image, like the web prototype.
 
-import type { Board, BoardLabel, BoardLine, BoardMark, Point } from "../board";
+import { boardCoordinate, formatCoordinate, formatNumberId, type AxisScale, type AxisTick, type Board, type BoardAnalysis, type BoardCalibration, type BoardLabel, type BoardLine, type BoardMark, type Point } from "../board";
+import { analyzeGeneralBoard, analyzeGraph, FORMULA_RE, pointPhase, smoothPolyline, type PlottedInput } from "./interpret";
 import { components, inkMask, type Gray, type Ink, type Rect, type Segment } from "./ink";
 
 export type Text = { text: string; confidence: number; rect: Rect };
@@ -84,6 +85,36 @@ export function splitNumbers(t: Text, gray: Gray): Text[] {
 // A number as a scale writes it: maybe a minus, digits, maybe a decimal part.
 export const NUMBER = /^[-−–—]?\d+([.,]\d+)?$/;
 
+// Reach beside an axis to collect scale labels (wide enough for decimal labels like "0.5").
+const SCALE_REACH = 0.09;
+
+// Common single-digit handwriting OCR confusions (e.g. a looped "4" read as "9").
+const DIGIT_CONFUSIONS: Record<string, string[]> = {
+  "0": ["6", "8", "9"],
+  "1": ["7", "4"],
+  "2": ["7", "3"],
+  "3": ["8", "2", "5"],
+  "4": ["9", "1", "7"],
+  "5": ["6", "3", "8"],
+  "6": ["0", "5", "8"],
+  "7": ["1", "2", "4"],
+  "8": ["3", "0", "6", "9"],
+  "9": ["4", "0", "8"],
+};
+
+function isConfusableDigit(seen: string, expected: string): boolean {
+  if (seen === expected) return true;
+  if (seen.length !== expected.length) return false;
+  let diffs = 0;
+  for (let i = 0; i < seen.length; i++) {
+    if (seen[i] === expected[i]) continue;
+    diffs++;
+    if (diffs > 1) return false;
+    if (!(DIGIT_CONFUSIONS[expected[i]!]?.includes(seen[i]!) ?? false)) return false;
+  }
+  return diffs === 1;
+}
+
 // An axis's scale: the numbers read beside it, in the row they are written
 // in, as far along the axis as each one sits. size is how tall they are.
 function scaleOf({ a, b }: Segment, texts: Text[], reach: number) {
@@ -100,7 +131,7 @@ function scaleOf({ a, b }: Segment, texts: Text[], reach: number) {
   if (!near.length) return null;
   const size = middle(near.map((t) => t.rect.h));
   const row = middle(near.map((t) => across(centre(t.rect))));
-  const numbers = near.filter((t) => Math.abs(across(centre(t.rect)) - row) <= size).sort((p, q) => along(centre(p.rect)) - along(centre(q.rect)));
+  const numbers = near.filter((t) => Math.abs(across(centre(t.rect)) - row) <= size * 1.2).sort((p, q) => along(centre(p.rect)) - along(centre(q.rect)));
   return { a, b, len, ux, uy, along, across, size, row, numbers };
 }
 
@@ -119,7 +150,7 @@ export function unreadMarks(gray: Gray, axes: Segment[], texts: Text[]): Mark[] 
   const marks: Mark[] = [];
   const known = (p: Point) => [...texts.map((t) => t.rect), ...marks.map((m) => m.rect)].some((r) => p.x >= r.x - 1 && p.x <= r.x + r.w + 1 && p.y >= r.y - 1 && p.y <= r.y + r.h + 1);
   for (const axis of axes) {
-    const scale = scaleOf(axis, texts, Math.hypot(w, h) * 0.06);
+    const scale = scaleOf(axis, texts, Math.hypot(w, h) * SCALE_REACH);
     if (!scale) continue;
     const { a, b, len, ux, uy, along, across, size, row } = scale;
 
@@ -179,8 +210,12 @@ const valueOf = (text: string) => parseFloat(text.trim().replace(/^[−–—]/,
 // - a number that breaks the order where its negative would fit lost its minus
 //   (seen on a tester's graph: down the y axis "2, 1, 0, -1, 2", the last
 //   written "-2" with a dash the reader left out);
-// - a letter in the row where the numbers either side say a whole number goes
-//   is that digit (seen on the same graph: "1, a, 3", the 2 written with a curl);
+// - a letter or low-confidence garble in the row where the numbers either side
+//   say a whole number goes is that digit (seen on paper graphs: "1, a, 3" or
+//   "1, ?, 3" where the 2 was read with low confidence);
+// - a handwritten digit at an evenly spaced tick that matches a known OCR
+//   confusion for the expected next value (e.g. "1, 2, 3, 9" where "4" was read
+//   as "9" at the exact 1-step spacing);
 // - a round letter by the crossing of two scales that run through zero is the
 //   origin's 0 (seen there too: read as "a");
 // - an unread mark one step past either end is the scale's next number, if a
@@ -192,7 +227,7 @@ const valueOf = (text: string) => parseFloat(text.trim().replace(/^[−–—]/,
 //   the origin, never found).
 export function fixScales(axes: Segment[], texts: Text[], gray: Gray, unread: Mark[] = []): Text[] {
   const out = texts.map((t) => ({ ...t }));
-  const reach = Math.hypot(gray.width, gray.height) * 0.06;
+  const reach = Math.hypot(gray.width, gray.height) * SCALE_REACH;
   const scales = axes.flatMap((axis) => scaleOf(axis, out, reach) ?? []);
   for (const { numbers, along, across, row, size } of scales) {
     const values = numbers.map((t) => valueOf(t.text));
@@ -207,14 +242,59 @@ export function fixScales(axes: Segment[], texts: Text[], gray: Gray, unread: Ma
       numbers[i]!.text = `-${numbers[i]!.text.trim()}`;
     }
     const at = numbers.map((t) => along(centre(t.rect)));
+    // Repair a single letter OR a low-confidence / non-numeric garble sitting in
+    // the scale row between two known numbers at an integer-aligned position.
     for (const t of out) {
       const c = centre(t.rect);
+      const trimmed = t.text.trim();
       const k = at.findIndex((p) => p > along(c));
-      if (!/^\p{L}$/u.test(t.text.trim()) || Math.abs(across(c) - row) > size || k < 1) continue;
+      const candidateToken = /^\p{L}$/u.test(trimmed) || (!NUMBER.test(trimmed) && (t.confidence < SURE || trimmed.length <= 2));
+      if (!candidateToken || Math.abs(across(c) - row) > size || k < 1) continue;
       const value = values[k - 1]! + ((values[k]! - values[k - 1]!) * (along(c) - at[k - 1]!)) / (at[k]! - at[k - 1]!);
       const whole = Math.round(value);
-      if (Math.abs(value - whole) <= 0.25 && whole !== values[k - 1] && whole !== values[k]) Object.assign(t, { text: String(whole), confidence: Math.max(t.confidence, SURE) });
+      if (Math.abs(value - whole) <= 0.25 && whole !== values[k - 1] && whole !== values[k]) {
+        Object.assign(t, { text: String(whole), confidence: Math.max(t.confidence, SURE) });
+      }
     }
+
+    // Re-read the scale's numbers after repairing interior garbles (e.g. "1, ?, 3, 9" -> "1, 2, 3, 9")
+    // so an evenly spaced tail/end outlier like "9" for "4" can be caught cleanly.
+    const refreshed = out
+      .filter((t) => NUMBER.test(t.text.trim()) && Math.abs(across(centre(t.rect)) - row) <= size * 1.2)
+      .sort((p, q) => along(centre(p.rect)) - along(centre(q.rect)));
+    const rVals = refreshed.map((t) => valueOf(t.text));
+    const rAt = refreshed.map((t) => along(centre(t.rect)));
+    if (rVals.length >= 3) {
+      const diffs = rVals.slice(1).map((v, i) => Math.abs(v - rVals[i]!)).filter((d) => d > 0);
+      const minStep = Math.min(...diffs);
+      // Count how many consecutive pairs match the minimal step cleanly.
+      const stepPairs: number[] = [];
+      for (let i = 1; i < rVals.length; i++) {
+        if (Math.abs(Math.abs(rVals[i]! - rVals[i - 1]!) - minStep) < 1e-6) {
+          stepPairs.push(Math.abs(rAt[i]! - rAt[i - 1]!));
+        }
+      }
+      if (stepPairs.length >= 2) {
+        stepPairs.sort((p, q) => p - q);
+        const unitGap = stepPairs[stepPairs.length >> 1]!;
+        // Check end ticks for a single-digit OCR confusion (e.g. "1, 2, 3, 9" at equal spacing).
+        for (const [idx, neighborIdx, dir] of [
+          [rVals.length - 1, rVals.length - 2, 1],
+          [0, 1, -1],
+        ] as const) {
+          const expected = +(rVals[neighborIdx]! + dir * up * minStep).toFixed(6);
+          const actual = rVals[idx]!;
+          if (Math.abs(actual - expected) < 1e-6) continue;
+          const distPx = Math.abs(rAt[idx]! - rAt[neighborIdx]!);
+          if (Math.abs(distPx - unitGap) <= unitGap * 0.35 && isConfusableDigit(refreshed[idx]!.text.trim(), String(expected))) {
+            refreshed[idx]!.text = String(expected);
+            refreshed[idx]!.confidence = Math.max(refreshed[idx]!.confidence, SURE);
+            rVals[idx] = expected;
+          }
+        }
+      }
+    }
+
     if (values.length < 3) continue;
     const step = Math.min(...values.slice(1).map((v, i) => Math.abs(v - values[i]!)).filter((d) => d > 0));
     // How far apart the numbers stand per step, as most of them do.
@@ -326,6 +406,97 @@ export function fixScales(axes: Segment[], texts: Text[], gray: Gray, unread: Ma
   return out;
 }
 
+// Fits a robust linear mapping (Theil-Sen median slope) from 0-1000 board
+// coordinates along an axis to its numeric scale values.
+function fitAxisScale(
+  axis: Segment,
+  numbers: Text[],
+  np: (p: Point) => Point,
+  origin?: Point,
+): AxisScale | undefined {
+  const a = np(axis.a);
+  const b = np(axis.b);
+  const len = Math.hypot(b.x - a.x, b.y - a.y);
+  if (len < 1) return undefined;
+  const ux = (b.x - a.x) / len;
+  const uy = (b.y - a.y) / len;
+  const proj = (p: Point) => (p.x - a.x) * ux + (p.y - a.y) * uy;
+
+  const samples = numbers
+    .map((t) => ({ p: proj(np(centre(t.rect))), v: valueOf(t.text), raw: t.text.trim() }))
+    .filter((s) => Number.isFinite(s.v));
+
+  // If only one non-zero scale number was read, anchor 0 at the axis intersection.
+  if (samples.length === 1 && origin && Math.abs(samples[0]!.v) > 1e-9) {
+    samples.push({ p: proj(np(origin)), v: 0, raw: "0" });
+  }
+  if (samples.length < 2) return undefined;
+
+  const slopes: number[] = [];
+  for (let i = 0; i < samples.length; i++) {
+    for (let j = i + 1; j < samples.length; j++) {
+      const dp = samples[j]!.p - samples[i]!.p;
+      if (Math.abs(dp) < 5) continue;
+      slopes.push((samples[j]!.v - samples[i]!.v) / dp);
+    }
+  }
+  if (!slopes.length) return undefined;
+  slopes.sort((p, q) => p - q);
+  const slope = slopes[slopes.length >> 1]!;
+  if (!Number.isFinite(slope) || Math.abs(slope) < 1e-9) return undefined;
+
+  const intercepts = samples.map((s) => s.v - slope * s.p).sort((p, q) => p - q);
+  const intercept = intercepts[intercepts.length >> 1]!;
+
+  // Choose display precision from the scale's decimal places (at least 1 decimal for smooth interpolation).
+  const maxFrac = samples.reduce((m, s) => {
+    const match = s.raw.match(/[.,](\d+)/);
+    return Math.max(m, match ? match[1]!.length : 0);
+  }, 0);
+  const decimals = Math.min(3, Math.max(1, maxFrac + (maxFrac > 0 ? 1 : 0)));
+
+  // Build monotonic tick anchors along the axis so piecewise-linear interpolation
+  // stays exact at every tick, even on hand-drawn non-uniform scales (e.g. 0.1, 0.2, 0.5).
+  const rawTicks = samples
+    .map((s) => ({
+      pos: s.p,
+      value: s.v,
+      label: formatNumberId(s.v, maxFrac),
+      point: { x: Math.round(a.x + ux * s.p), y: Math.round(a.y + uy * s.p) },
+    }))
+    .sort((p, q) => p.pos - q.pos);
+
+  // Deduplicate very close projections and keep only strictly monotonic ticks
+  // aligned with the dominant slope direction.
+  const dir = Math.sign(slope);
+  const ticks: AxisTick[] = [];
+  for (const tk of rawTicks) {
+    const prev = ticks.at(-1);
+    if (!prev) {
+      ticks.push(tk);
+      continue;
+    }
+    if (tk.pos - prev.pos < 8) continue;
+    if (Math.sign(tk.value - prev.value) === dir) ticks.push(tk);
+  }
+
+  // If origin -> 0 wasn't already in samples and sits strictly before/after all
+  // ticks in the same monotonic direction, add it as an anchor so values between
+  // the origin and the first tick interpolate cleanly.
+  if (origin && ticks.length >= 2 && !ticks.some((tk) => Math.abs(tk.value) < 1e-6)) {
+    const oPos = proj(np(origin));
+    const oPoint = { x: Math.round(a.x + ux * oPos), y: Math.round(a.y + uy * oPos) };
+    const first = ticks[0]!;
+    const last = ticks[ticks.length - 1]!;
+    if (oPos < first.pos - 8 && Math.sign(first.value - 0) === dir) {
+      ticks.unshift({ pos: oPos, value: 0, label: "0", point: oPoint });
+    } else if (oPos > last.pos + 8 && Math.sign(0 - last.value) === dir) {
+      ticks.push({ pos: oPos, value: 0, label: "0", point: oPoint });
+    }
+  }
+
+  return { ax: a.x, ay: a.y, ux, uy, slope, intercept, decimals, ...(ticks.length >= 2 ? { ticks } : {}) };
+}
 
 // Where two lines meet, or the first line's start if they run side by side.
 function meeting(p: { a: Point; ux: number; uy: number }, q: { a: Point; ux: number; uy: number }): Point {
@@ -368,6 +539,26 @@ function distanceToPolyline(p: Point, points: Point[]) {
     const l = dx * dx + dy * dy;
     const t = l ? Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / l)) : 0;
     best = Math.min(best, Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy)));
+  }
+  return best;
+}
+
+function closestPointOnPolyline(p: Point, points: Point[]): Point {
+  let best = points[0]!;
+  let bestD = Infinity;
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i - 1]!;
+    const b = points[i]!;
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const l = dx * dx + dy * dy;
+    const t = l ? Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / l)) : 0;
+    const q = { x: a.x + t * dx, y: a.y + t * dy };
+    const d = Math.hypot(p.x - q.x, p.y - q.y);
+    if (d < bestD) {
+      bestD = d;
+      best = q;
+    }
   }
   return best;
 }
@@ -427,6 +618,7 @@ function readingOrder(list: Text[]): Text[] {
 
 const tidy = (text: string) => text.trim().replace(/\s+/g, " ");
 const isShortName = (text: string) => /^[\p{L}\p{N}]{1,3}$/u.test(text) && text.length <= 3;
+const isCrossMarker = (text: string) => /^[xX×+*]$/.test(text.trim());
 
 export function buildBoard(ink: Ink, texts: Text[]): Board {
   const { width: w, height: h } = ink;
@@ -485,16 +677,23 @@ export function buildBoard(ink: Ink, texts: Text[]): Board {
   // Each axis's scale is spoken in full on its own, not as loose words.
   const onScale = new Set<Text>();
   const scales: string[] = [];
+  const scaleNumbers = (axis: Segment) => (scaleOf(axis, texts, diagonal * SCALE_REACH)?.numbers ?? []).filter(sure);
   const scaleOn = (axis: Segment, name: string) => {
-    const numbers = (scaleOf(axis, texts, diagonal * 0.06)?.numbers ?? []).filter(sure);
+    const numbers = scaleNumbers(axis);
     numbers.forEach((t) => onScale.add(t));
     const values = spokenScale(numbers);
     if (values.length) scales.push(`Skala sumbu ${name}: ${values.join(", ")}.`);
-    return values.length > 1 ? `, skala ${values[0]} sampai ${values.at(-1)}` : "";
+    return { text: values.length > 1 ? `, skala ${values[0]} sampai ${values.at(-1)}` : "", numbers, values };
   };
+
+  let calibration: BoardCalibration | undefined;
+  let xScaleValues: string[] = [];
+  let yScaleValues: string[] = [];
   if (axes) {
-    const xScale = scaleOn(axes.x, "mendatar");
-    const yScale = scaleOn(axes.y, "tegak");
+    const xScaleInfo = scaleOn(axes.x, "mendatar");
+    const yScaleInfo = scaleOn(axes.y, "tegak");
+    xScaleValues = xScaleInfo.values;
+    yScaleValues = yScaleInfo.values;
     // An axis is usually named at its far end: right of the x axis, top of the y axis.
     const xEnd = axes.x.a.x > axes.x.b.x ? axes.x.a : axes.x.b;
     const yEnd = axes.y.a.y < axes.y.b.y ? axes.y.a : axes.y.b;
@@ -509,18 +708,32 @@ export function buildBoard(ink: Ink, texts: Text[]): Board {
     }
     lines.push({
       id: "x",
-      label: `Sumbu mendatar${xName ? `, ${tidy(xName.text)}` : ""}${xScale}`,
+      label: `Sumbu mendatar${xName ? `, ${tidy(xName.text)}` : ""}${xScaleInfo.text}`,
       role: "axis",
       points: [np(axes.x.a), np(axes.x.b)],
       keywords: ["sumbu x", "mendatar", ...(xName ? [tidy(xName.text).toLowerCase()] : [])],
     });
     lines.push({
       id: "y",
-      label: `Sumbu tegak${yName ? `, ${tidy(yName.text)}` : ""}${yScale}`,
+      label: `Sumbu tegak${yName ? `, ${tidy(yName.text)}` : ""}${yScaleInfo.text}`,
       role: "axis",
       points: [np(axes.y.a), np(axes.y.b)],
       keywords: ["sumbu y", "tegak", ...(yName ? [tidy(yName.text).toLowerCase()] : [])],
     });
+
+    const xUnit = { a: axes.x.a, ux: (axes.x.b.x - axes.x.a.x) / (length(axes.x) || 1), uy: (axes.x.b.y - axes.x.a.y) / (length(axes.x) || 1) };
+    const yUnit = { a: axes.y.a, ux: (axes.y.b.x - axes.y.a.x) / (length(axes.y) || 1), uy: (axes.y.b.y - axes.y.a.y) / (length(axes.y) || 1) };
+    const origin = meeting(xUnit, yUnit);
+    const xCal = fitAxisScale(axes.x, xScaleInfo.numbers, np, origin);
+    const yCal = fitAxisScale(axes.y, yScaleInfo.numbers, np, origin);
+    if (xCal || yCal) {
+      calibration = {
+        ...(xCal ? { x: xCal } : {}),
+        ...(yCal ? { y: yCal } : {}),
+        ...(xName ? { xName: tidy(xName.text) } : {}),
+        ...(yName ? { yName: tidy(yName.text) } : {}),
+      };
+    }
   }
 
   // With axes found, the graph lives between them. Lines and strokes entirely
@@ -572,13 +785,49 @@ export function buildBoard(ink: Ink, texts: Text[]): Board {
   });
 
   const curves = strokes.filter((s) => !s.straight);
+  // Smooth raw skeleton polylines and pre-compute extrema for interpretation.
+  const curveInsights: { points: Point[]; trendText: string; peak?: Point; valley?: Point }[] = [];
+  const interpretations: string[] = [];
   curves.forEach((s, i) => {
+    const smooth = smoothPolyline(s.points, 2);
     const name = curves.length > 1 ? `Kurva ${count(i + 1)}` : "Kurva";
+    const trendText = trend(smooth, h * 0.04);
+    const highest = smooth.reduce((best, p) => (p.y < best.y ? p : best), smooth[0]!);
+    const lowest = smooth.reduce((best, p) => (p.y > best.y ? p : best), smooth[0]!);
+    const peak = trendText.includes("naik lalu turun") ? highest : undefined;
+    const valley = trendText.includes("turun lalu naik") ? lowest : undefined;
+    curveInsights.push({ points: smooth, trendText, peak, valley });
+
+    const bothCalibrated = !!(calibration?.x && calibration?.y);
+    let extra = "";
+    if (bothCalibrated && peak) {
+      const pNorm = np(peak);
+      const coordText = formatCoordinate(calibration, pNorm.x, pNorm.y);
+      if (coordText) {
+        extra = `, puncak di ${coordText}`;
+        interpretations.push(`${name} ${trendText}, mencapai puncak di sekitar ${coordText}.`);
+      }
+    } else if (bothCalibrated && valley) {
+      const vNorm = np(valley);
+      const coordText = formatCoordinate(calibration, vNorm.x, vNorm.y);
+      if (coordText) {
+        extra = `, titik terendah di ${coordText}`;
+        interpretations.push(`${name} ${trendText}, mencapai titik terendah di sekitar ${coordText}.`);
+      }
+    } else if (bothCalibrated && trendText !== "datar") {
+      const walk = s.points[0]!.x <= s.points.at(-1)!.x ? s.points : [...s.points].reverse();
+      const startNorm = np(walk[0]!);
+      const endNorm = np(walk.at(-1)!);
+      const startTxt = formatCoordinate(calibration, startNorm.x, startNorm.y);
+      const endTxt = formatCoordinate(calibration, endNorm.x, endNorm.y);
+      if (startTxt && endTxt) interpretations.push(`${name} ${trendText}, dari ${startTxt} hingga ${endTxt}.`);
+    }
+
     lines.push({
       id: `k${i + 1}`,
-      label: `${name}, ${trend(s.points, h * 0.04)}`,
+      label: `${name}, ${trendText}${extra}`,
       role: "curve",
-      points: s.points.map(np),
+      points: smooth.map(np),
       keywords: ["kurva", "garis lengkung", "grafik", ...(curves.length > 1 ? [name.toLowerCase()] : [])],
     });
   });
@@ -612,38 +861,164 @@ export function buildBoard(ink: Ink, texts: Text[]): Board {
   });
 
   const curvePoints = curves.map((s) => s.points);
+  const peakPoints = curveInsights.flatMap((c) => (c.peak ? [c.peak] : []));
+  const valleyPoints = curveInsights.flatMap((c) => (c.valley ? [c.valley] : []));
   const said: string[] = [];
+  const primaryCurve = curveInsights[0];
+  const primaryWalk = primaryCurve ? (primaryCurve.points[0]!.x <= primaryCurve.points.at(-1)!.x ? primaryCurve.points : [...primaryCurve.points].reverse()) : [];
+  const plottedPoints: PlottedInput[] = [];
+  const pointPlaces: Point[] = [];
+  let autoPointIndex = 0;
+
+  const snapToCurve = (p: Point): Point => {
+    let best = p;
+    let bestD = Infinity;
+    for (const pts of curvePoints) {
+      const q = closestPointOnPolyline(p, pts);
+      const d = dist(p, q);
+      if (d < bestD) {
+        bestD = d;
+        best = q;
+      }
+    }
+    return best;
+  };
+
   readingOrder(texts)
     .filter((t) => !used.has(t))
     .forEach((t, i) => {
       const text = tidy(t.text);
-      const nearCurve = curvePoints.some((points) => distanceToPolyline(centre(t.rect), points) < diagonal * 0.06);
-      const point = sure(t) && isShortName(text) && nearCurve && !onScale.has(t);
-      if (sure(t) && !onScale.has(t)) said.push(text);
+      const mid = centre(t.rect);
+      const nearCurve = curvePoints.some((points) => distanceToPolyline(mid, points) < diagonal * 0.06);
+      const crossOnCurve = nearCurve && !onScale.has(t) && isCrossMarker(text);
+      const point = (sure(t) && isShortName(text) && nearCurve && !onScale.has(t)) || crossOnCurve;
+      if (sure(t) && !onScale.has(t) && !crossOnCurve) said.push(text);
+
+      if (point) {
+        const snapped = snapToCurve(mid);
+        pointPlaces.push(snapped);
+        const norm = np(snapped);
+        const isPeak = peakPoints.some((p) => dist(snapped, p) < diagonal * 0.06);
+        const isValley = !isPeak && valleyPoints.some((p) => dist(snapped, p) < diagonal * 0.06);
+        const displayLabel = crossOnCurve ? `P${++autoPointIndex}` : text;
+        const spokenBase = crossOnCurve ? `Titik ${autoPointIndex}` : `Titik ${text}`;
+        const coord = boardCoordinate(calibration, norm.x, norm.y);
+        const coordText = formatCoordinate(calibration, norm.x, norm.y);
+        const phase = pointPhase(snapped, primaryWalk, isPeak, isValley, primaryCurve?.peak, primaryCurve?.valley);
+        const roleNote = calibration || crossOnCurve ? (phase.spokenPhrase ? `, ${phase.spokenPhrase}` : "") : "";
+        const spoken = `${spokenBase}${roleNote}${coordText ? `, di ${coordText}` : ""}`;
+        const markRect = crossOnCurve ? { x: norm.x, y: norm.y, w: Math.max(40, nx(t.rect.w)), h: Math.max(40, ny(t.rect.h)) } : { ...box(t.rect), x: norm.x, y: norm.y };
+        plottedPoints.push({ id: `t${i + 1}`, label: displayLabel, spokenName: spokenBase, at: snapped, norm, coordText, isPeak, isValley });
+        marks.push({
+          id: `t${i + 1}`,
+          label: displayLabel,
+          spoken,
+          kind: "point",
+          ...(coord ? { coordinate: coord } : {}),
+          ...markRect,
+          keywords: [
+            spokenBase.toLowerCase(),
+            displayLabel.toLowerCase(),
+            ...(isPeak ? ["puncak", "maksimum", "tertinggi"] : []),
+            ...(isValley ? ["lembah", "minimum", "terendah"] : []),
+          ],
+        });
+        return;
+      }
+
       marks.push({
         id: `t${i + 1}`,
         label: text,
-        spoken: !sure(t) ? "Tulisan tidak terbaca" : point ? `Titik ${text}` : text,
-        kind: point ? "point" : "text",
+        spoken: !sure(t) ? "Tulisan tidak terbaca" : text,
+        kind: "text",
         ...box(t.rect),
-        keywords: sure(t) ? (point ? [`titik ${text.toLowerCase()}`, text.toLowerCase()] : [text.toLowerCase()]) : [],
+        keywords: sure(t) ? [text.toLowerCase()] : [],
         ...(sure(t) ? {} : { uncertain: true }),
       });
     });
+
+  // Also promote cross ("X") markers detected directly on curves by ink.ts when
+  // OCR did not read them (common when an "X" sits right on the curve stroke).
+  const detectedMarkers = [...(ink.markers ?? [])]
+    .filter((m) => inGraph([m]) && !pointPlaces.some((p) => dist(p, m) < diagonal * 0.06))
+    .sort((a, b) => a.x - b.x);
+  detectedMarkers.forEach((m, idx) => {
+    const snapped = snapToCurve(m);
+    const norm = np(snapped);
+    const isPeak = peakPoints.some((p) => dist(snapped, p) < diagonal * 0.06);
+    const isValley = !isPeak && valleyPoints.some((p) => dist(snapped, p) < diagonal * 0.06);
+    const num = ++autoPointIndex;
+    const displayLabel = `P${num}`;
+    const spokenBase = `Titik ${num}`;
+    const coord = boardCoordinate(calibration, norm.x, norm.y);
+    const coordText = formatCoordinate(calibration, norm.x, norm.y);
+    const phase = pointPhase(snapped, primaryWalk, isPeak, isValley, primaryCurve?.peak, primaryCurve?.valley);
+    const roleNote = phase.spokenPhrase ? `, ${phase.spokenPhrase}` : "";
+    const spoken = `${spokenBase}${roleNote}${coordText ? `, di ${coordText}` : ""}`;
+    plottedPoints.push({ id: `p${idx + 1}`, label: displayLabel, spokenName: spokenBase, at: snapped, norm, coordText, isPeak, isValley });
+    marks.push({
+      id: `p${idx + 1}`,
+      label: displayLabel,
+      spoken,
+      kind: "point",
+      ...(coord ? { coordinate: coord } : {}),
+      x: norm.x,
+      y: norm.y,
+      w: 50,
+      h: 50,
+      keywords: [
+        spokenBase.toLowerCase(),
+        displayLabel.toLowerCase(),
+        ...(isPeak ? ["puncak", "maksimum", "tertinggi"] : []),
+        ...(isValley ? ["lembah", "minimum", "terendah"] : []),
+      ],
+    });
+  });
+
+  if (plottedPoints.length && calibration?.x && calibration?.y) {
+    const ordered = [...plottedPoints].sort((a, b) => a.norm.x - b.norm.x);
+    const list = ordered
+      .filter((p) => p.coordText)
+      .slice(0, 6)
+      .map((p) => `${p.spokenName} di ${p.coordText}${p.isPeak ? " (puncak)" : ""}`);
+    if (list.length) interpretations.push(`Ada ${count(list.length)} titik pada kurva: ${list.join("; ")}.`);
+  }
 
   const unsure = texts.filter((t) => !sure(t)).length;
   const readable = [...attached, ...said];
   const straightCount = others.length + strokes.filter((s) => s.straight).length;
   const shapeNames = [...new Set(ink.shapes.map((r) => r.name))];
-  const kind: Board["kind"] = axes ? "graph" : ink.shapes.length >= 2 ? "flowchart" : "diagram";
+  const hasFormulaText = !axes && !ink.shapes.length && !curves.length && !straightCount && readable.some((t) => FORMULA_RE.test(t));
+  const kind: Board["kind"] = axes ? "graph" : ink.shapes.length >= 2 ? "flowchart" : hasFormulaText ? "formula" : "diagram";
   const parts = [
     axes ? "dua sumbu" : "",
     curves.length ? `${count(curves.length)} kurva` : "",
     ...shapeNames.map((name) => `${count(ink.shapes.filter((r) => r.name === name).length)} ${name}`),
     straightCount ? `${count(straightCount)} garis lurus` : "",
   ].filter(Boolean);
-  const title = kind === "graph" ? "Grafik" : kind === "flowchart" ? (shapeNames.every((n) => n.startsWith("persegi")) ? "Diagram dengan kotak" : "Diagram dengan bentuk") : "Gambar di papan";
+  const title =
+    kind === "graph"
+      ? "Grafik"
+      : kind === "flowchart"
+        ? shapeNames.every((n) => n.startsWith("persegi"))
+          ? "Diagram dengan kotak"
+          : "Diagram dengan bentuk"
+        : kind === "formula"
+          ? "Rumus di papan"
+          : "Gambar di papan";
   const found = lines.length + marks.length > 0;
+
+  const analysis: BoardAnalysis | undefined =
+    kind === "graph" && curveInsights.length
+      ? analyzeGraph({ curves: curveInsights, calibration, plottedPoints, xScaleValues, yScaleValues, np })
+      : found
+        ? analyzeGeneralBoard({ kind, lines, marks, readableTexts: readable })
+        : undefined;
+
+  const interpretationText =
+    analysis && calibration?.x && calibration?.y
+      ? analysis.spoken
+      : interpretations.join(" ");
 
   return {
     found,
@@ -651,11 +1026,13 @@ export function buildBoard(ink: Ink, texts: Text[]): Board {
     kind,
     title,
     summary: found
-      ? `${title}. ${parts.length ? `Ada ${parts.join(", ")}.` : ""} ${scales.join(" ")} ${readable.length ? `Tulisan terbaca: ${readable.slice(0, 8).join(", ")}.` : scales.length ? "" : "Tidak ada tulisan yang terbaca."}`.replace(/\s+/g, " ").trim()
+      ? `${title}. ${parts.length ? `Ada ${parts.join(", ")}.` : ""} ${interpretationText} ${scales.join(" ")} ${readable.length ? `Tulisan terbaca: ${readable.slice(0, 8).join(", ")}.` : scales.length ? "" : "Tidak ada tulisan yang terbaca."}`.replace(/\s+/g, " ").trim()
       : "",
     uncertain: unsure ? `Ada ${count(unsure)} tulisan yang tidak terbaca dengan yakin.` : "",
     lines,
     marks,
     labels,
+    ...(calibration ? { calibration } : {}),
+    ...(analysis ? { analysis } : {}),
   };
 }

@@ -1,6 +1,6 @@
 /// <reference types="bun" />
 import { describe, expect, test } from "bun:test";
-import type { Point } from "../board";
+import { boardCoordinate, type Point } from "../board";
 import { findInk, type Gray } from "./ink";
 import { buildBoard, fixScales, looksLikeText, splitNumbers, SURE, trend, unreadMarks, withCloserLook, type Text } from "./scene";
 
@@ -61,6 +61,26 @@ describe("findInk", () => {
       const nearest = Math.min(...parabola.map((q) => Math.hypot(p.x - q.x, p.y - q.y)));
       expect(nearest).toBeLessThan(6);
     }
+  });
+
+  test("a parabola cut at its peak by an erased X marker rejoins into one continuous curve", () => {
+    const peakMarker = { x: 188, y: 50, w: 20, h: 20 };
+    const ink = findInk(graph, [peakMarker]);
+    expect(ink.strokes.filter((s) => !s.straight)).toHaveLength(1);
+  });
+
+  test("cross (X) markers drawn directly on a curve are detected as curve markers", () => {
+    const cross = (cx: number, cy: number, r = 9) => [
+      [{ x: cx - r, y: cy - r }, { x: cx + r, y: cy + r }],
+      [{ x: cx - r, y: cy + r }, { x: cx + r, y: cy - r }],
+    ];
+    const marked = board((stroke) => {
+      drawGraph(stroke);
+      for (const seg of [...cross(120, 138), ...cross(198, 60), ...cross(276, 138)]) stroke(seg);
+    });
+    const ink = findInk(marked, []);
+    expect(ink.strokes.filter((s) => !s.straight)).toHaveLength(1);
+    expect(ink.markers?.length ?? 0).toBeGreaterThanOrEqual(2);
   });
 
   test("a closed rectangle is a box, not a stroke", () => {
@@ -209,6 +229,33 @@ describe("buildBoard", () => {
     expect(result.marks.find((m) => m.label === "B")).toMatchObject({ kind: "point", spoken: "Titik B" });
   });
 
+  test("a calibrated graph reports peak coordinates and plotted X-marker coordinates in its summary", () => {
+    const calibratedTexts: Text[] = [
+      at("1", 110, 272),
+      at("2", 180, 272),
+      at("3", 250, 272),
+      at("4", 320, 272),
+      at("0.1", 10, 215),
+      at("0.2", 10, 175),
+      at("0.5", 10, 55),
+      { text: "X", confidence: 0.85, rect: { x: 192, y: 54, w: 12, h: 12 } },
+    ];
+    const board = buildBoard(findInk(graph, calibratedTexts.map((t) => t.rect)), calibratedTexts);
+    expect(board.calibration?.x).toBeDefined();
+    expect(board.calibration?.y).toBeDefined();
+    const peakPoint = board.marks.find((m) => m.kind === "point");
+    expect(peakPoint?.label).toBe("P1");
+    expect(peakPoint?.spoken).toContain("puncak kurva");
+    expect(peakPoint?.spoken).toContain("x =");
+    expect(peakPoint?.spoken).toContain("y =");
+    expect(board.summary).toContain("puncak di sekitar");
+    expect(board.summary).toContain("titik pada kurva");
+    const coord = boardCoordinate(board.calibration, peakPoint!.x, peakPoint!.y);
+    expect(coord?.x).toBeGreaterThan(1.8);
+    expect(coord?.x).toBeLessThan(2.6);
+    expect(coord?.y).toBeGreaterThan(0.4);
+  });
+
   test("an unsure reading is never spoken as fact", () => {
     const unsure = result.marks.find((m) => m.label === "h4rg?");
     expect(unsure?.spoken).toBe("Tulisan tidak terbaca");
@@ -281,6 +328,10 @@ describe("fixScales", () => {
     expect(read([onX("1", 1), onX("a", 2), onX("3", 3), onX("x", 4)])).toEqual(["1", "2", "3", "x"]);
     // The order proves it, however unsure the reader was of the letter.
     expect(fixScales(axes, [onX("1", 1), { ...onX("C", 2), confidence: 0.3 }, onX("3", 3)], paper)[1]!.confidence).toBeGreaterThanOrEqual(SURE);
+  });
+
+  test("a low-confidence garble between numbers and an OCR-confused end digit (9 for 4) are repaired", () => {
+    expect(read([onX("1", 1), { ...onX("?", 2), confidence: 0.35 }, onX("3", 3), onX("9", 4)])).toEqual(["1", "2", "3", "4"]);
   });
 
   test("a round letter by the origin of two scales through zero is 0", () => {
@@ -629,5 +680,94 @@ describe("common school graphs", () => {
     });
     expect(result).not.toContain("bentuk");
     expect(result).toContain("satu kurva");
+  });
+});
+
+test("buildBoard produces structured Vision-Model-grade graph analysis with shape, symmetry, peak, and point phases", () => {
+  const pts = Array.from({ length: 21 }, (_, i) => {
+    const t = i / 20;
+    const x = 100 + t * 400;
+    const y = 450 - 300 * Math.sin(Math.PI * t);
+    return { x, y };
+  });
+  const ink = {
+    width: 600,
+    height: 600,
+    horizontal: [{ a: { x: 100, y: 450 }, b: { x: 520, y: 450 } }],
+    vertical: [{ a: { x: 100, y: 460 }, b: { x: 100, y: 80 } }],
+    strokes: [{ points: pts, straight: false }],
+    shapes: [],
+    markers: [
+      { x: 200, y: 450 - 300 * Math.sin(Math.PI * 0.25) },
+      { x: 300, y: 150 },
+      { x: 400, y: 450 - 300 * Math.sin(Math.PI * 0.75) },
+    ],
+  };
+  const texts = [
+    { text: "1", confidence: 0.95, rect: { x: 190, y: 465, w: 20, h: 24 } },
+    { text: "2", confidence: 0.95, rect: { x: 290, y: 465, w: 20, h: 24 } },
+    { text: "3", confidence: 0.95, rect: { x: 390, y: 465, w: 20, h: 24 } },
+    { text: "4", confidence: 0.95, rect: { x: 490, y: 465, w: 20, h: 24 } },
+    { text: "0.1", confidence: 0.95, rect: { x: 42, y: 340, w: 36, h: 24 } },
+    { text: "0.2", confidence: 0.95, rect: { x: 42, y: 240, w: 36, h: 24 } },
+    { text: "0.5", confidence: 0.95, rect: { x: 42, y: 140, w: 36, h: 24 } },
+  ];
+  const board = buildBoard(ink, texts);
+  expect(board.analysis).toBeDefined();
+  expect(board.analysis!.shape).toContain("parabola");
+  expect(board.analysis!.symmetry).toContain("simetris");
+  expect(board.analysis!.points.length).toBe(3);
+  expect(board.analysis!.points[0]!.role).toBe("rising");
+  expect(board.analysis!.points[1]!.role).toBe("peak");
+  expect(board.analysis!.points[2]!.role).toBe("falling");
+  expect(board.analysis!.insights.length).toBeGreaterThanOrEqual(4);
+  expect(board.calibration?.y?.ticks?.length).toBeGreaterThanOrEqual(3);
+});
+
+describe("general STEM analysis", () => {
+  test("flowcharts produce ordered step sequence analysis", () => {
+    const picture = board((stroke) => {
+      for (const y of [20, 115, 210]) stroke([{ x: 140, y }, { x: 260, y }, { x: 260, y: y + 60 }, { x: 140, y: y + 60 }, { x: 140, y }]);
+      stroke([{ x: 200, y: 80 }, { x: 200, y: 115 }]);
+      stroke([{ x: 200, y: 175 }, { x: 200, y: 210 }]);
+    });
+    const texts: Text[] = [
+      { text: "Mulai", confidence: 0.95, rect: { x: 175, y: 40, w: 50, h: 20 } },
+      { text: "Proses", confidence: 0.95, rect: { x: 175, y: 135, w: 50, h: 20 } },
+      { text: "Selesai", confidence: 0.95, rect: { x: 175, y: 230, w: 50, h: 20 } },
+    ];
+    const result = buildBoard(findInk(picture, texts.map((t) => t.rect)), texts);
+    expect(result.analysis?.category).toBe("flowchart");
+    expect(result.analysis?.points.map((p) => p.label)).toEqual(["Mulai", "Proses", "Selesai"]);
+    expect(result.analysis?.spoken).toContain("Mulai");
+  });
+
+  test("geometry board detects 3D solid projection cues and dimensional annotations", () => {
+    const ink = {
+      width: 400,
+      height: 300,
+      horizontal: [],
+      vertical: [],
+      strokes: [
+        { points: [{ x: 100, y: 120 }, { x: 140, y: 80 }], straight: true },
+        { points: [{ x: 220, y: 120 }, { x: 260, y: 80 }], straight: true },
+      ],
+      shapes: [
+        { name: "persegi", x: 100, y: 120, w: 120, h: 120, outline: [{ x: 100, y: 120 }, { x: 220, y: 120 }, { x: 220, y: 240 }, { x: 100, y: 240 }] },
+      ],
+    };
+    const texts: Text[] = [{ text: "6 cm", confidence: 0.95, rect: { x: 140, y: 250, w: 40, h: 20 } }];
+    const result = buildBoard(ink, texts);
+    expect(result.analysis?.category).toBe("geometry");
+    expect(result.analysis?.insights.some((line) => line.includes("6 cm"))).toBe(true);
+  });
+
+  test("pure formula board is classified as formula with STEM insights", () => {
+    const ink = { width: 400, height: 300, horizontal: [], vertical: [], strokes: [], shapes: [] };
+    const texts: Text[] = [{ text: "F = m * a", confidence: 0.95, rect: { x: 120, y: 120, w: 120, h: 28 } }];
+    const result = buildBoard(ink, texts);
+    expect(result.kind).toBe("formula");
+    expect(result.analysis?.category).toBe("formula");
+    expect(result.analysis?.spoken).toContain("F = m * a");
   });
 });
